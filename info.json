@@ -1,10 +1,10 @@
 {
- "W": 640,
- "H": 360,
- "FPS": 23.976023976023978,
- "Frames": 4485,
+ "W": 1280,
+ "H": 720,
+ "FPS": 24.0,
+ "Frames": 26912,
  "ChunkFrames": 48,
- "Files": 32,
- "Duration": 187.061875,
- "Source": "Bx8qvpPaBODwxkt.mp4"
+ "Files": 187,
+ "Duration": 1121.3333333333333,
+ "Source": "preshow_00.mp4, preshow_01.mp4, preshow_02.mp4, preshow_03.mp4, preshow_04.mp4"
 }
