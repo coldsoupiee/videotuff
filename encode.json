@@ -1,0 +1,6 @@
+{
+ "video": "preshow/preshow_*.mp4",
+ "max_width": 1280,
+ "threshold": 8,
+ "max_fps": 24
+}
