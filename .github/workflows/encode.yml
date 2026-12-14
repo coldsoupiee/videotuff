@@ -1,20 +1,22 @@
 # Converts the video (.mp4) into frames for the Roblox screen.
-# Upload a .mp4 to the repo (or Actions > Encode video > Run workflow) and the workflow
-# creates info.json + 001.txt, 002.txt... + audio.mp3 in the repo root by itself.
+# Upload a .mp4 (or several parts + encode.json) to the repo, or Actions > Encode video > Run workflow,
+# and the workflow creates info.json + 001.txt, 002.txt... + audio.mp3 in the repo root by itself.
+# Settings: encode.json (video pattern, max_width, threshold, max_fps). The Run workflow fields override it.
 name: Encode video
 
 on:
   push:
     paths:
       - "**.mp4"
+      - "encode.json"
   workflow_dispatch:
     inputs:
       max_width:
-        description: "Max width (640 = 360p, 854 = 480p, 1280 = 720p)"
-        default: "640"
+        description: "Max width (640 = 360p, 854 = 480p, 1280 = 720p). Empty = encode.json"
+        default: ""
       threshold:
-        description: "Compression (higher = smaller and uglier)"
-        default: "14"
+        description: "Compression (higher = smaller and uglier). Empty = encode.json"
+        default: ""
 
 permissions:
   contents: write
@@ -22,7 +24,7 @@ permissions:
 jobs:
   encode:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 340
     steps:
       - uses: actions/checkout@v4
       - name: Install
@@ -33,23 +35,40 @@ jobs:
       - name: Write encoder
         run: |
           cat > /tmp/encode.py <<'PYEOF'
-          # Converts the newest .mp4 in the repo into frames for the Roblox VideoStream
+          # Converts the video into frames for the Roblox VideoStream
           # (info.json + 001.txt, 002.txt... in the repo root) and extracts audio.mp3.
+          # Settings: encode.json in the repo root (optional), e.g.
+          #   {"video": "preshow/*.mp4", "max_width": 1280, "threshold": 8, "max_fps": 24}
+          # "video" can be a pattern: all matching files are joined in name order (a video cut in parts).
+          # Without encode.json (or "video"), the newest .mp4 is used.
           import os, sys, glob, json, struct, base64, subprocess
           import numpy as np, zstandard
 
-          MAX_W = int(os.environ.get("MAX_WIDTH", "640"))     # max width (keeps 16:9 etc.)
-          FPS_MAX = float(os.environ.get("MAX_FPS", "24"))    # max frames per second
-          T = float(os.environ.get("THRESHOLD", "14"))        # higher = smaller files, more artifacts
+          cfg = json.load(open("encode.json")) if os.path.exists("encode.json") else {}
+          MAX_W = int(os.environ.get("MAX_WIDTH") or cfg.get("max_width", 640))      # max width (keeps 16:9 etc.)
+          FPS_MAX = float(os.environ.get("MAX_FPS") or cfg.get("max_fps", 24))       # max frames per second
+          T = float(os.environ.get("THRESHOLD") or cfg.get("threshold", 14))         # higher = smaller files, more artifacts
           CH = 48                                             # frames per chunk (keyframe each chunk)
           PER_FILE = 3                                        # chunks per .txt
 
-          vids = sorted(glob.glob("*.mp4") + glob.glob("**/*.mp4", recursive=True), key=os.path.getmtime)
-          vids = [v for v in dict.fromkeys(vids)]
-          if not vids:
-              sys.exit("no .mp4 in the repo")
-          src = os.environ.get("VIDEO") or vids[-1]
-          print("video:", src)
+          pattern = os.environ.get("VIDEO") or cfg.get("video")
+          if pattern:
+              parts = sorted(glob.glob(pattern))
+          else:
+              vids = sorted(set(glob.glob("*.mp4") + glob.glob("**/*.mp4", recursive=True)), key=os.path.getmtime)
+              parts = vids[-1:]
+          if not parts:
+              sys.exit("no video found")
+          print("video parts:", parts)
+          if len(parts) > 1:
+              with open("/tmp/parts.txt", "w") as f:
+                  for p_ in parts:
+                      f.write("file '%s'\n" % os.path.abspath(p_))
+              subprocess.check_call(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", "/tmp/parts.txt",
+                                     "-c", "copy", "/tmp/joined.mp4"])
+              src = "/tmp/joined.mp4"
+          else:
+              src = parts[0]
 
           probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
               "-show_entries", "stream=width,height,r_frame_rate", "-of", "json", src]))["streams"][0]
@@ -92,7 +111,20 @@ jobs:
               rows = (s[:, :, 0] | (s[:, :, 1] << 2) | (s[:, :, 2] << 4) | (s[:, :, 3] << 6)).astype(np.uint8)
               return e0, e1, rows, rec
 
+          for old in glob.glob("[0-9][0-9][0-9].txt"):
+              os.remove(old)
           chunks, buf, frames = [], [], 0
+          nfiles, total = 0, 0
+          def write_file():
+              global chunks, nfiles, total
+              if not chunks:
+                  return
+              nfiles += 1
+              data = b"".join(chunks)
+              total += len(data)
+              with open(f"{nfiles:03d}.txt", "w") as f:
+                  f.write(base64.b64encode(data).decode())
+              chunks = []
           def flush():
               global buf
               if not buf:
@@ -104,6 +136,8 @@ jobs:
               z = cctx.compress(masks + E0 + E1 + R)
               chunks.append(struct.pack("<HI", len(buf), len(z)) + z)
               buf = []
+              if len(chunks) == PER_FILE:
+                  write_file()
 
           while True:
               raw = p.stdout.read(W * H * 3)
@@ -126,32 +160,36 @@ jobs:
               if frames % 500 == 0:
                   print("frames:", frames, flush=True)
           flush()
-
-          for old in glob.glob("[0-9][0-9][0-9].txt"):
-              os.remove(old)
-          n = 0
-          for i in range(0, len(chunks), PER_FILE):
-              n += 1
-              with open(f"{n:03d}.txt", "w") as f:
-                  f.write(base64.b64encode(b"".join(chunks[i:i + PER_FILE])).decode())
+          write_file()
+          n = nfiles
           info = {"W": W, "H": H, "FPS": fps, "Frames": frames, "ChunkFrames": CH, "Files": n,
-                  "Duration": frames / fps, "Source": os.path.basename(src)}
+                  "Duration": frames / fps, "Source": ", ".join(os.path.basename(p_) for p_ in parts)}
           json.dump(info, open("info.json", "w"), indent=1)
           subprocess.call(["ffmpeg", "-v", "error", "-y", "-i", src, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "audio.mp3"])
-          total = sum(len(c) for c in chunks)
           print(info)
           print(f"data: {total / 1e6:.1f} MB = {total / 1024 / (frames / fps):.0f} KB/s per player")
 
           PYEOF
       - name: Encode
         env:
-          MAX_WIDTH: ${{ github.event.inputs.max_width || '640' }}
-          THRESHOLD: ${{ github.event.inputs.threshold || '14' }}
+          MAX_WIDTH: ${{ github.event.inputs.max_width }}
+          THRESHOLD: ${{ github.event.inputs.threshold }}
         run: python3 /tmp/encode.py
       - name: Commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          # frames in batches of 40 files (big pushes fail), then info.json + audio + deletions
+          batch=()
+          for f in [0-9][0-9][0-9].txt; do
+            batch+=("$f")
+            if [ ${#batch[@]} -ge 40 ]; then
+              git add -- "${batch[@]}"
+              git commit -q -m "Frames up to $f" || true
+              git push
+              batch=()
+            fi
+          done
           git add -A
-          git commit -m "Encoded video frames" || echo "nothing to commit"
+          git commit -m "Encoded video" || echo "nothing to commit"
           git push
