@@ -1,0 +1,158 @@
+# Converts the video (.mp4) into frames for the Roblox screen.
+# Upload a .mp4 to the repo (or Actions > Encode video > Run workflow) and the workflow
+# creates info.json + 001.txt, 002.txt... + audio.mp3 in the repo root by itself.
+name: Encode video
+
+on:
+  push:
+    paths:
+      - "**.mp4"
+  workflow_dispatch:
+    inputs:
+      max_width:
+        description: "Max width (640 = 360p, 854 = 480p, 1280 = 720p)"
+        default: "640"
+      threshold:
+        description: "Compression (higher = smaller and uglier)"
+        default: "14"
+
+permissions:
+  contents: write
+
+jobs:
+  encode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          pip install numpy zstandard
+      - name: Write encoder
+        run: |
+          cat > /tmp/encode.py <<'PYEOF'
+          # Converts the newest .mp4 in the repo into frames for the Roblox VideoStream
+          # (info.json + 001.txt, 002.txt... in the repo root) and extracts audio.mp3.
+          import os, sys, glob, json, struct, base64, subprocess
+          import numpy as np, zstandard
+
+          MAX_W = int(os.environ.get("MAX_WIDTH", "640"))     # max width (keeps 16:9 etc.)
+          FPS_MAX = float(os.environ.get("MAX_FPS", "24"))    # max frames per second
+          T = float(os.environ.get("THRESHOLD", "14"))        # higher = smaller files, more artifacts
+          CH = 48                                             # frames per chunk (keyframe each chunk)
+          PER_FILE = 3                                        # chunks per .txt
+
+          vids = sorted(glob.glob("*.mp4") + glob.glob("**/*.mp4", recursive=True), key=os.path.getmtime)
+          vids = [v for v in dict.fromkeys(vids)]
+          if not vids:
+              sys.exit("no .mp4 in the repo")
+          src = os.environ.get("VIDEO") or vids[-1]
+          print("video:", src)
+
+          probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0",
+              "-show_entries", "stream=width,height,r_frame_rate", "-of", "json", src]))["streams"][0]
+          sw, sh = probe["width"], probe["height"]
+          num, den = probe["r_frame_rate"].split("/")
+          fps = min(float(num) / float(den), FPS_MAX)
+          W = min(MAX_W, sw)
+          H = round(sh * W / sw)
+          W, H = W // 4 * 4, H // 4 * 4
+          print(f"{sw}x{sh} -> {W}x{H} @ {fps:.3f} fps")
+
+          p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", src, "-vf", f"fps={fps},scale={W}:{H}:flags=area",
+              "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+          bw, bh = W // 4, H // 4
+          nb = bw * bh
+          mb = (nb + 7) // 8
+          cur = np.zeros((bh, bw, 4, 4, 3), np.float32)
+          cctx = zstandard.ZstdCompressor(level=19)
+          LUM = np.array([.299, .587, .114], np.float32)
+
+          def q565(c):
+              return ((np.round(c[:, 0] * 31 / 255).astype(np.uint16) << 11)
+                      | (np.round(c[:, 1] * 63 / 255).astype(np.uint16) << 5)
+                      | np.round(c[:, 2] * 31 / 255).astype(np.uint16))
+
+          def ex(e):
+              return np.stack([np.floor(((e >> 11) & 31) * 255 / 31 + .5), np.floor(((e >> 5) & 63) * 255 / 63 + .5),
+                               np.floor((e & 31) * 255 / 31 + .5)], -1)
+
+          def encode_blocks(b):
+              lum = b @ LUM
+              ar = np.arange(len(b))
+              e0 = q565(b[ar, lum.argmin(1)])
+              e1 = q565(b[ar, lum.argmax(1)])
+              d0, d1 = ex(e0), ex(e1)
+              pal = np.stack([d0, np.floor((2 * d0 + d1) / 3), np.floor((d0 + 2 * d1) / 3), d1], 1).astype(np.float32)
+              sel = ((b[:, :, None, :] - pal[:, None, :, :]) ** 2).sum(-1).argmin(-1).astype(np.uint8)
+              rec = pal[ar[:, None], sel]
+              s = sel.reshape(-1, 4, 4)
+              rows = (s[:, :, 0] | (s[:, :, 1] << 2) | (s[:, :, 2] << 4) | (s[:, :, 3] << 6)).astype(np.uint8)
+              return e0, e1, rows, rec
+
+          chunks, buf, frames = [], [], 0
+          def flush():
+              global buf
+              if not buf:
+                  return
+              masks = b"".join(np.packbits(m, bitorder="little").tobytes().ljust(mb, b"\0") for m, _, _, _ in buf)
+              E0 = b"".join(e0.astype("<u2").tobytes() for _, e0, _, _ in buf)
+              E1 = b"".join(e1.astype("<u2").tobytes() for _, _, e1, _ in buf)
+              R = b"".join(r.tobytes() for _, _, _, r in buf)
+              z = cctx.compress(masks + E0 + E1 + R)
+              chunks.append(struct.pack("<HI", len(buf), len(z)) + z)
+              buf = []
+
+          while True:
+              raw = p.stdout.read(W * H * 3)
+              if len(raw) < W * H * 3:
+                  break
+              img = np.frombuffer(raw, np.uint8).reshape(bh, 4, bw, 4, 3).transpose(0, 2, 1, 3, 4).astype(np.float32)
+              m = np.ones((bh, bw), bool) if not buf else np.abs(img - cur).mean((2, 3, 4)) > T
+              mf = m.reshape(-1)
+              blocks = img.reshape(-1, 16, 3)[mf]
+              if len(blocks):
+                  e0, e1, rows, rec = encode_blocks(blocks)
+                  cur.reshape(-1, 16, 3)[mf] = rec
+              else:
+                  e0 = e1 = np.zeros(0, np.uint16)
+                  rows = np.zeros((0, 4), np.uint8)
+              buf.append((mf, e0, e1, rows))
+              frames += 1
+              if len(buf) == CH:
+                  flush()
+              if frames % 500 == 0:
+                  print("frames:", frames, flush=True)
+          flush()
+
+          for old in glob.glob("[0-9][0-9][0-9].txt"):
+              os.remove(old)
+          n = 0
+          for i in range(0, len(chunks), PER_FILE):
+              n += 1
+              with open(f"{n:03d}.txt", "w") as f:
+                  f.write(base64.b64encode(b"".join(chunks[i:i + PER_FILE])).decode())
+          info = {"W": W, "H": H, "FPS": fps, "Frames": frames, "ChunkFrames": CH, "Files": n,
+                  "Duration": frames / fps, "Source": os.path.basename(src)}
+          json.dump(info, open("info.json", "w"), indent=1)
+          subprocess.call(["ffmpeg", "-v", "error", "-y", "-i", src, "-vn", "-c:a", "libmp3lame", "-b:a", "192k", "audio.mp3"])
+          total = sum(len(c) for c in chunks)
+          print(info)
+          print(f"data: {total / 1e6:.1f} MB = {total / 1024 / (frames / fps):.0f} KB/s per player")
+
+          PYEOF
+      - name: Encode
+        env:
+          MAX_WIDTH: ${{ github.event.inputs.max_width || '640' }}
+          THRESHOLD: ${{ github.event.inputs.threshold || '14' }}
+        run: python3 /tmp/encode.py
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git add -A -- info.json audio.mp3 '[0-9][0-9][0-9].txt'
+          git add -A -u
+          git commit -m "Encoded video frames" || echo "nothing to commit"
+          git push
